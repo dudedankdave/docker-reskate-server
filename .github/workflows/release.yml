@@ -9,6 +9,9 @@
 # never moves; RESKATE_IMAGE_REVISION in the image says which it is. A merge to main that changes the
 # image builds and pushes a new revision for the current release (the rollover's image_updates rolls
 # it out to empty servers); tools/hub-prune.py then deletes the older revision tags of each version. Pull requests build both images without pushing (slim stays feature-equal).
+# Every upstream release also gets a GitHub release here (tag = the upstream tag, notes = the upstream
+# notes). Releases the schedule missed (an older one it never built, or one that came out between two
+# runs) are caught up by the catchup job: it starts this workflow with backfill_tag for each of them.
 # Needs the repository secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (a Docker Hub access token).
 # Optional secret DISCORD_WEBHOOK_UPDATES_ADMIN: a Discord webhook told when a run fails (once, not
 # every 30 min) and when it runs through again. New releases and images are announced by the
@@ -32,6 +35,10 @@ on:
         description: "Pre-release test build: the upstream release tag, e.g. v2.1.0-pre. Pushes only <ver>-pre and <ver>-pre-slim (never latest, <major>.<minor> or a revision) and skips the tools image and the Hub README"
         type: string
         default: ""
+      backfill_tag:
+        description: "Catch up one past upstream release, e.g. v2.1.4-3 or 20261115: builds <ver> and <ver>-slim (+ their -r<n>) if Docker Hub lacks them, never the moving tags (latest, <major>.<minor>, slim), and creates the GitHub release if missing. The scheduled run starts this itself for every release it missed."
+        type: string
+        default: ""
   pull_request:
   # A merge to main that changes the image builds it again for the current ReSkate release, as a new
   # revision: <version>-r<n> (n = commits on main) besides the moving tags.
@@ -53,7 +60,7 @@ permissions:
   actions: read    # the failure notice looks at the run before
 
 concurrency:
-  group: release-image-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+  group: release-image-${{ github.event_name == 'pull_request' && github.ref || inputs.backfill_tag && format('backfill-{0}', inputs.backfill_tag) || 'main' }}
   cancel-in-progress: false
 
 env:
@@ -80,8 +87,8 @@ jobs:
         id: release
         run: |
           set -euo pipefail
-          if [ -n "$PRE_TAG" ]; then
-            curl -fsSL -m 30 "https://github.com/$UPSTREAM/releases/download/$PRE_TAG/launcher.json" -o launcher.json
+          if [ -n "$PRE_TAG$BACKFILL_TAG" ]; then
+            curl -fsSL -m 30 "https://github.com/$UPSTREAM/releases/download/${PRE_TAG:-$BACKFILL_TAG}/launcher.json" -o launcher.json
           else
             curl -fsSL -m 30 "https://github.com/$UPSTREAM/releases/latest/download/launcher.json" -o launcher.json
           fi
@@ -89,24 +96,31 @@ jobs:
           import json, os, re
           info = json.load(open("launcher.json", encoding="utf-8-sig"))["server_linux"]
           v = info["version"]
-          assert re.fullmatch(r"\d+(\.\d+)+(-\d+)?(-hotfix(-\d+)?)?", v), v
+          assert re.fullmatch(r"\d+(\.\d+)*(-\d+)?(-hotfix(-\d+)?)?", v), v
           url = info["url"]
+          # the upstream tag: v2.1.4 for numbered releases, 20261116 for date builds
+          tag = os.environ["PRE_TAG"] or os.environ["BACKFILL_TAG"] or ("v" + v if "." in v else v)
+          assert re.fullmatch(r"[A-Za-z0-9._-]+", tag), tag
           if url.startswith("asset:"):
-              url = f"https://github.com/{os.environ['UPSTREAM']}/releases/download/{os.environ['PRE_TAG'] or 'v' + v}/{url[6:]}"
+              url = f"https://github.com/{os.environ['UPSTREAM']}/releases/download/{tag}/{url[6:]}"
           # Everything below lands in $GITHUB_OUTPUT and in later scripts: only plain characters get through.
           assert re.fullmatch(r"https://[A-Za-z0-9.-]+/[A-Za-z0-9._~%/+-]+", url), url
           assert re.fullmatch(r"[0-9a-f]{64}", info["sha256"].lower()), "sha256"
           assert re.fullmatch(r"([0-9a-f]{64})?", info.get("exe_sha256", "").lower()), "exe_sha256"
           print(f"version={v}")
-          print(f"minor={'.'.join(v.split('.')[:2])}")
+          # a date build (20261116) has no <major>.<minor> (no extra tag) and its tag has no "v"
+          print(f"minor={'.'.join(v.split('.')[:2]) if '.' in v else ''}")
           print(f"url={url}")
           print(f"sha256={info['sha256'].lower()}")
           print(f"exe_sha256={info.get('exe_sha256', '').lower()}")
           print(f"pre={'true' if os.environ['PRE_TAG'] else 'false'}")
+          print(f"backfill={'true' if os.environ['BACKFILL_TAG'] else 'false'}")
+          print(f"tag={tag}")
           PY
           rm launcher.json
         env:
           PRE_TAG: ${{ inputs.pre_tag }}
+          BACKFILL_TAG: ${{ inputs.backfill_tag }}
 
       - name: Already on Docker Hub?
         id: hub
@@ -140,10 +154,10 @@ jobs:
             slim=$(missing "$v-slim")
             # a release ReSkate pulled again (2.0.8 went back to 2.0.7): <v> is on Docker Hub, but the
             # moving tags still point at the pulled one, so build <v> again to move them back
-            if [ "$default" = false ] && [ "$(digest latest)" != "$(digest "$v")" ]; then
+            if [ "${{ steps.release.outputs.backfill }}" != true ] && [ "$default" = false ] && [ "$(digest latest)" != "$(digest "$v")" ]; then
               echo "$IMAGE:latest is not $IMAGE:$v, building it again" >&2; default=true
             fi
-            if [ "$slim" = false ] && [ "$(digest slim)" != "$(digest "$v-slim")" ]; then
+            if [ "${{ steps.release.outputs.backfill }}" != true ] && [ "$slim" = false ] && [ "$(digest slim)" != "$(digest "$v-slim")" ]; then
               echo "$IMAGE:slim is not $IMAGE:$v-slim, building it again" >&2; slim=true
             fi
           fi
@@ -165,9 +179,14 @@ jobs:
           if [ "${{ steps.release.outputs.pre }}" = true ]; then
             default="$IMAGE:$v-pre"
             slim="$IMAGE:$v-pre-slim"
+          elif [ "${{ steps.release.outputs.backfill }}" = true ]; then
+            r=${{ steps.rev.outputs.revision }}
+            default="$IMAGE:$v,$IMAGE:$v-$r"
+            slim="$IMAGE:$v-slim,$IMAGE:$v-$r-slim"
           else
             r=${{ steps.rev.outputs.revision }}
-            default="$IMAGE:$v,$IMAGE:$v-$r,$IMAGE:${{ steps.release.outputs.minor }},$IMAGE:latest"
+            minor="${{ steps.release.outputs.minor }}"
+            default="$IMAGE:$v,$IMAGE:$v-$r,${minor:+$IMAGE:$minor,}$IMAGE:latest"
             slim="$IMAGE:$v-slim,$IMAGE:$v-$r-slim,$IMAGE:slim"
           fi
           echo "default=$default" >> "$GITHUB_OUTPUT"
@@ -227,7 +246,7 @@ jobs:
 
       # The tools image (bridge, rollover, bot, modules) follows main, not the ReSkate releases.
       - uses: docker/setup-buildx-action@v3
-        if: github.event_name != 'schedule' && steps.hub.outputs.build != 'true' && steps.release.outputs.pre != 'true'
+        if: github.event_name != 'schedule' && steps.hub.outputs.build != 'true' && steps.release.outputs.pre != 'true' && steps.release.outputs.backfill != 'true'
 
       - name: Log in to Docker Hub (tools)
         if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.push)) && !(steps.hub.outputs.build == 'true' && steps.hub.outputs.push == 'true')
@@ -237,7 +256,7 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build (and push) the tools image
-        if: github.event_name != 'schedule' && steps.release.outputs.pre != 'true'
+        if: github.event_name != 'schedule' && steps.release.outputs.pre != 'true' && steps.release.outputs.backfill != 'true'
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -269,9 +288,44 @@ jobs:
           NOTES
           gh release create "$TAG" --prerelease --target "$GITHUB_SHA" --title "ReSkate $VERSION pre-release (test build)" --notes-file notes.md
 
+      # A GitHub release per upstream release (tag = the upstream tag), made whether or not an image had to
+      # be built. Only the newest upstream release is marked "latest".
+      - name: GitHub release
+        if: steps.release.outputs.pre != 'true' && steps.hub.outputs.push == 'true' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag }}
+          VERSION: ${{ steps.release.outputs.version }}
+          BACKFILL: ${{ steps.release.outputs.backfill }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then echo "release $TAG exists already"; exit 0; fi
+          gh api "repos/$UPSTREAM/releases/tags/$TAG" --jq '.body // ""' | tr -d '\r' > upstream.md
+          {
+            echo "Docker image for the [ReSkate](https://github.com/$UPSTREAM) dedicated server, **ReSkate $VERSION** ([upstream release](https://github.com/$UPSTREAM/releases/tag/$TAG))."
+            echo
+            echo "## Images"
+            echo
+            echo '```bash'
+            echo "docker pull $IMAGE:$VERSION"
+            echo "docker pull $IMAGE:$VERSION-slim"
+            echo '```'
+            echo
+            echo "Moving tags (\`latest\`, \`slim\`, \`<major>.<minor>\`) point at the newest upstream release only."
+            if [ "$BACKFILL" = true ]; then
+              echo "This release was caught up later; its image holds the helper scripts of \`main\` at that time."
+            fi
+            echo
+            echo "## Upstream release notes"
+            echo
+            cat upstream.md
+          } > notes.md
+          if [ "$BACKFILL" = true ]; then latest=--latest=false; else latest=--latest; fi
+          gh release create "$TAG" "$latest" --target "$GITHUB_SHA" --title "ReSkate $VERSION" --notes-file notes.md
+
       - name: Docker Hub README
         continue-on-error: true
-        if: steps.hub.outputs.build == 'true' && steps.hub.outputs.push == 'true' && steps.release.outputs.pre != 'true'
+        if: steps.hub.outputs.build == 'true' && steps.hub.outputs.push == 'true' && steps.release.outputs.pre != 'true' && steps.release.outputs.backfill != 'true'
         run: |
           python3 tools/hub-readme.py > hub-readme.md
           token=$(curl -fsS -X POST https://hub.docker.com/v2/users/login -H 'Content-Type: application/json' \
@@ -323,3 +377,45 @@ jobs:
           python3 -c 'import json, sys; print(json.dumps({"username": "ReSkate image build", "content": sys.argv[1] + "\n" + sys.argv[2], "allowed_mentions": {"parse": []}}))' "$text" "$RUN_URL" \
             | curl -fsS -m 20 -H 'Content-Type: application/json' --data @- "$HOOK" >/dev/null \
             || echo "::warning::Discord did not take the message"
+
+  # The build job only looks at the newest upstream release. This one looks at the newest dozen: for each
+  # without a Docker Hub image (<ver> or <ver>-slim) or without a GitHub release here, it starts this
+  # workflow with backfill_tag (runs in parallel; they never touch the moving tags). It waits while a
+  # backfill is still queued or running, so a slow build is not started twice.
+  catchup:
+    if: github.event_name == 'schedule'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Start a backfill for every missed release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          busy=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?event=workflow_dispatch&per_page=30" \
+            --jq '[.workflow_runs[] | select(.status != "completed")] | length')
+          if [ "$busy" != 0 ]; then echo "$busy dispatched run(s) still going, waiting"; exit 0; fi
+          # newest first, without the newest one (the build job takes care of it)
+          tags=$(gh api "repos/$UPSTREAM/releases?per_page=30" \
+            --jq '[.[] | select(.prerelease == false and .draft == false and ([.assets[].name] | index("launcher.json")))][1:12][].tag_name')
+          started=0
+          for tag in $tags; do
+            case "$tag" in *[!A-Za-z0-9._-]*) continue ;; esac
+            ver=$(curl -fsSL -m 30 "https://github.com/$UPSTREAM/releases/download/$tag/launcher.json" \
+              | python3 -c 'import json,sys; print(json.load(sys.stdin)["server_linux"]["version"])') || { echo "no server in $tag, skipped"; continue; }
+            need=false
+            for t in "$ver" "$ver-slim"; do
+              code=$(curl -sS -m 20 -o /dev/null -w '%{http_code}' "https://hub.docker.com/v2/repositories/$IMAGE/tags/$t") || code=000
+              [ "$code" = 404 ] && need=true
+            done
+            gh release view "$tag" >/dev/null 2>&1 || need=true
+            if [ "$need" = true ]; then
+              echo "starting backfill for $tag ($ver)"
+              gh workflow run release.yml --ref main -f backfill_tag="$tag"
+              started=$((started + 1))
+            fi
+          done
+          echo "$started backfill(s) started"
