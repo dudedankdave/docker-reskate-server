@@ -92,13 +92,13 @@ jobs:
           assert re.fullmatch(r"\d+(\.\d+)*(-\d+)?(-hotfix(-\d+)?)?", v), v
           url = info["url"]
           if url.startswith("asset:"):
-              url = f"https://github.com/{os.environ['UPSTREAM']}/releases/download/{os.environ['PRE_TAG'] or 'v' + v}/{url[6:]}"
+              url = f"https://github.com/{os.environ['UPSTREAM']}/releases/download/{os.environ['PRE_TAG'] or ('v' + v if '.' in v else v)}/{url[6:]}"
           # Everything below lands in $GITHUB_OUTPUT and in later scripts: only plain characters get through.
           assert re.fullmatch(r"https://[A-Za-z0-9.-]+/[A-Za-z0-9._~%/+-]+", url), url
           assert re.fullmatch(r"[0-9a-f]{64}", info["sha256"].lower()), "sha256"
           assert re.fullmatch(r"([0-9a-f]{64})?", info.get("exe_sha256", "").lower()), "exe_sha256"
           print(f"version={v}")
-          # a date build (20261116) has no <major>.<minor>: no extra tag
+          # a date build (20261116) has no <major>.<minor> (no extra tag) and its tag has no "v"
           print(f"minor={'.'.join(v.split('.')[:2]) if '.' in v else ''}")
           print(f"url={url}")
           print(f"sha256={info['sha256'].lower()}")
