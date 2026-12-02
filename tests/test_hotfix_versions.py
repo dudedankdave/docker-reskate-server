@@ -51,6 +51,18 @@ class HotfixVersionTest(unittest.TestCase):
         with mock.patch.object(updater, "curl", return_value=LAUNCHER):
             self.assertEqual(updater.latest()["version"], "2.1.4-2")
 
+    def test_date_builds_are_accepted_and_newest(self):
+        # ReSkate 20261114+ are date-numbered ("Build 20261116"), newer than every 2.x release
+        body = json.dumps({"server_linux": {"version": "20261116", "url": "asset:x.tar.gz"}}).encode()
+        with mock.patch.object(rollover, "fetch", return_value=body):
+            self.assertEqual(rollover.latest_release(), "20261116")
+        with mock.patch.object(updater, "curl", return_value=body):
+            self.assertEqual(updater.latest()["version"], "20261116")
+        for mod in (updater, rollover):
+            self.assertGreater(mod.numbers("20261116"), mod.numbers("2.1.4-5-hotfix-2"))
+            self.assertGreater(mod.numbers("20261117"), mod.numbers("20261116"))
+        self.assertEqual(rollover.name_version("20261116"), "20261116")
+
     def test_garbage_is_still_refused(self):
         bad = json.dumps({"server_linux": {"version": "2.1.4-rc"}}).encode()
         with mock.patch.object(rollover, "fetch", return_value=bad):
