@@ -10,7 +10,7 @@
 #   docker build --build-arg VERSION=1.1.0 -t dudedankdave/reskate-server:1.1.0 .
 
 # ---- build stage: validate and stage the server files ----------------------
-FROM debian:trixie-slim AS server
+FROM ubuntu:26.04 AS server
 COPY Server/ /out/
 RUN set -e; cd /out; \
     for f in ReSkateServer libsteam_api.so libtier0_s.so libvstdlib_s.so steamclient.so; do \
@@ -19,7 +19,8 @@ RUN set -e; cd /out; \
     chmod 755 ReSkateServer; chmod 644 *.so
 
 # ---- runtime stage ---------------------------------------------------------
-FROM debian:trixie-slim
+# Ubuntu 26.04 LTS for glibc 2.43: ReSkate 20261205 needs GLIBC_2.43, Debian trixie has 2.41.
+FROM ubuntu:26.04
 ARG VERSION=dev
 # The build of this repository: r<n> (commits on main), so the same ReSkate version can get newer images.
 ARG REVISION=dev
@@ -30,6 +31,7 @@ LABEL org.opencontainers.image.title="reskate-server" \
 RUN apt-get update \
  && apt-get install -y --no-install-recommends libssl3t64 ca-certificates curl unzip python3-minimal libpython3-stdlib python3-discord tini \
  && rm -rf /var/lib/apt/lists/* \
+ && userdel -r ubuntu \
  && useradd -m -u 1000 reskate \
  && mkdir -p /data /mods /home/reskate/.steam/sdk64 \
  && chown reskate:reskate /data /mods /home/reskate/.steam /home/reskate/.steam/sdk64

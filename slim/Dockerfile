@@ -11,8 +11,10 @@ WORKDIR /src
 COPY slim/go.mod slim/go.sum slim/*.go ./
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/reskate .
 
-# ---- assemble the filesystem: server files, tini, a static busybox for `sh` ----------------
-FROM debian:trixie-slim AS rootfs
+# ---- assemble the filesystem: server files, glibc, tini, a static busybox for `sh` ---------
+# Ubuntu 26.04 LTS for glibc 2.43 (ReSkate 20261205 needs GLIBC_2.43). No distroless image has it
+# yet, so the runtime is distroless/static and the server's shared libraries come from here.
+FROM ubuntu:26.04 AS rootfs
 RUN apt-get update \
  && apt-get install -y --no-install-recommends tini busybox-static \
  && rm -rf /var/lib/apt/lists/*
@@ -22,6 +24,16 @@ RUN set -e; cd /rootfs/app; \
       [ -f "$f" ] || { echo "missing Server/$f in build context" >&2; exit 1; }; \
     done; \
     chmod 755 ReSkateServer; chmod 644 *.so
+# The libraries the server and its .so files link against (glibc, libstdc++, libgcc_s, libcrypto,
+# zlib, zstd ...), resolved by ldd, plus the dynamic loader. The server's own .so stay in /app.
+RUN set -e; mkdir -p /rootfs/usr/lib/x86_64-linux-gnu /rootfs/usr/lib64; \
+    for f in /rootfs/app/ReSkateServer /rootfs/app/*.so; do LD_LIBRARY_PATH=/rootfs/app ldd "$f"; done \
+      | awk '$2 == "=>" && $3 ~ /^\// { print $3 }' | grep -v '^/rootfs/app/' | sort -u \
+      | while read -r lib; do cp -L "$lib" /rootfs/usr/lib/x86_64-linux-gnu/; done; \
+    if LD_LIBRARY_PATH=/rootfs/app ldd /rootfs/app/ReSkateServer | grep -q 'not found'; then \
+      LD_LIBRARY_PATH=/rootfs/app ldd /rootfs/app/ReSkateServer; exit 1; \
+    fi; \
+    cp -L /lib64/ld-linux-x86-64.so.2 /rootfs/usr/lib64/
 COPY --from=gobuild /out/reskate /rootfs/app/reskate
 # The server runs `sh -c "curl ..."` for the global ban list: sh = static busybox, curl = our binary.
 RUN set -e; mkdir -p /rootfs/usr/bin /rootfs/bin /rootfs/usr/local/bin /rootfs/data /rootfs/mods /rootfs/home/reskate/.steam/sdk64; \
@@ -36,7 +48,8 @@ RUN set -e; mkdir -p /rootfs/usr/bin /rootfs/bin /rootfs/usr/local/bin /rootfs/d
     echo 3354750 > /rootfs/app/steam_appid.txt
 
 # ---- runtime ---------------------------------------------------------------------------
-FROM gcr.io/distroless/cc-debian13
+# distroless/static: users, CA certificates, /tmp, no libc of its own (that one comes from rootfs)
+FROM gcr.io/distroless/static-debian13
 ARG VERSION=dev
 # The build of this repository: r<n> (commits on main), so the same ReSkate version can get newer images.
 ARG REVISION=dev
