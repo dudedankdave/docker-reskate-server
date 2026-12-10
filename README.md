@@ -67,7 +67,7 @@ Without `STEAM_TOKEN` every restart gives the server a new Steam ID and **join c
 
 | Tag | What it is | Download |
 |---|---|---|
-| `latest` | Newest ReSkate release, default image (Debian slim) | 73 MB |
+| `latest` | Newest ReSkate release, default image (Ubuntu 26.04) | 73 MB |
 | `2.1.2`, `2.1` | That ReSkate release, pinned (`2.1` follows the newest `2.1.x`; `2.0` stays on 2.0.7, `1.1` on 1.1.8) | 73 MB |
 | `slim` | Newest ReSkate release, [slim (distroless) image](#slim-image) | 37 MB |
 | `2.1.2-slim` | That ReSkate release, pinned, slim | 37 MB |
@@ -354,7 +354,7 @@ ReSkate releases often and the game client updates itself, so the server has to 
 
 | | Default (`latest`, `2.1.2`) | `slim` |
 |---|---|---|
-| Base image | `debian:trixie-slim` | `gcr.io/distroless/cc-debian13` |
+| Base image | `ubuntu:26.04` | `gcr.io/distroless/static-debian13` + glibc 2.43 from Ubuntu 26.04 |
 | ReSkate server | Native Linux x86_64 build from the release (no Wine), with the Steam libraries from the same archive (`libsteam_api.so`, `steamclient.so`, `libtier0_s.so`, `libvstdlib_s.so`) | same |
 | Thunderstore download and unzip | `curl` + `unzip` | Built into the Go binary |
 | Entrypoint, Discord sidecar, healthcheck | Python 3 scripts (`python3-minimal`) | One static Go binary (`/app/reskate`) |
@@ -391,7 +391,7 @@ Use the release version as `VERSION`, and tag the image `<major>.<minor>` and `l
 
 | File | Purpose |
 |---|---|
-| `Dockerfile` | Image build (Debian slim, tini, curl, minimal Python) |
+| `Dockerfile` | Image build (Ubuntu 26.04, tini, curl, minimal Python) |
 | `app/entrypoint.py` | Env vars to `ReSkateServer.json`, starts the Discord sidecar, then the server |
 | `app/notifier.py` | Discord feeds and the update policy |
 | `app/updater.py` | `/data/server`, downloading and verifying releases |
