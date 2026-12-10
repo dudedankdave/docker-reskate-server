@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.13"     # the default image's Python (Debian trixie)
+          python-version: "3.14"     # the default image's Python (Ubuntu 26.04)
       - uses: actions/setup-go@v5
         with:
           go-version-file: slim/go.mod
