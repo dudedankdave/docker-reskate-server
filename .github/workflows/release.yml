@@ -393,6 +393,8 @@ jobs:
       - name: Start a backfill for every missed release
         env:
           GH_TOKEN: ${{ github.token }}
+          # no checkout in this job: gh release / gh workflow need the repository named
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           busy=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?event=workflow_dispatch&per_page=30" \
