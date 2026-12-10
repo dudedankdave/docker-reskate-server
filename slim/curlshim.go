@@ -1,14 +1,21 @@
 package main
 
-// The server reads the ReSkate global ban list by running, through sh:
+// The server runs curl through sh for the ReSkate global ban list:
 //
 //	curl --silent --show-error --fail --max-time 15 --max-filesize N --proto =https
 //	     --user-agent ReSkateServer/1 <url>
+//
+// and, since 20261205, for its update check and downloads (maps, plugins), which follow
+// redirects and may write to a file:
+//
+//	curl --silent --show-error --fail --location --max-time 20 --max-filesize N
+//	     --proto =https --proto-redir =https [--output <file>] [--url] <url>
 //
 // This is a minimal stand-in for exactly that, so the image needs no curl. Anything it does
 // not know is refused loudly (exit 2) instead of being guessed at.
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,8 +27,10 @@ import (
 
 func curlMain(args []string) int {
 	fail, maxTime, maxSize, ua, proto := false, 0, int64(0), "curl/8", ""
+	location, protoRedir, output := false, "", ""
 	var url string
-	needVal := map[string]bool{"--max-time": true, "-m": true, "--max-filesize": true, "--proto": true, "--user-agent": true, "-A": true}
+	needVal := map[string]bool{"--max-time": true, "-m": true, "--max-filesize": true, "--proto": true, "--user-agent": true, "-A": true,
+		"--proto-redir": true, "--output": true, "-o": true, "--url": true}
 	for i := 0; i < len(args); i++ {
 		a, val := args[i], ""
 		hasVal := false
@@ -60,6 +69,14 @@ func curlMain(args []string) int {
 			proto = next()
 		case "--user-agent", "-A":
 			ua = next()
+		case "--location", "-L":
+			location = true
+		case "--proto-redir":
+			protoRedir = next()
+		case "--output", "-o":
+			output = next()
+		case "--url":
+			url = next()
 		default:
 			if strings.HasPrefix(a, "-") {
 				fmt.Fprintf(os.Stderr, "curl: option %s: is unknown\n", a)
@@ -76,13 +93,31 @@ func curlMain(args []string) int {
 		fmt.Fprintln(os.Stderr, "curl: (1) Protocol not supported or disabled in libcurl")
 		return 1
 	}
-	c := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	// Like curl: no redirects without --location, at most 50 with it; --proto-redir =https keeps
+	// them on https (--proto alone applies to the first URL only).
+	errProto := errors.New("redirect to a protocol not allowed")
+	c := &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if !location {
+			return http.ErrUseLastResponse
+		}
+		if len(via) >= 50 {
+			return errors.New("maximum (50) redirects followed")
+		}
+		if protoRedir == "=https" && req.URL.Scheme != "https" {
+			return errProto
+		}
+		return nil
+	}}
 	if maxTime > 0 {
 		c.Timeout = time.Duration(maxTime) * time.Second
 	}
 	req, _ := http.NewRequest("GET", url, nil)
 	req.Header.Set("User-Agent", ua)
 	resp, err := c.Do(req)
+	if errors.Is(err, errProto) {
+		fmt.Fprintln(os.Stderr, "curl: (1) Protocol not supported or disabled in libcurl")
+		return 1
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "curl: (7) %v\n", err)
 		return 7
@@ -108,6 +143,13 @@ func curlMain(args []string) int {
 	if maxSize > 0 && int64(len(body)) > maxSize {
 		fmt.Fprintln(os.Stderr, "curl: (63) Maximum file size exceeded")
 		return 63
+	}
+	if output != "" && output != "-" {
+		if err := os.WriteFile(output, body, 0o644); err != nil {
+			fmt.Fprintf(os.Stderr, "curl: (23) Failure writing output to destination: %v\n", err)
+			return 23
+		}
+		return 0
 	}
 	os.Stdout.Write(body)
 	return 0
